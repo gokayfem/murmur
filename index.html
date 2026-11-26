@@ -1,0 +1,775 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Murmur</title>
+<meta name="description" content="A swarm of lights that lives on this page, senses only your pointer, and decides for itself what to do about you.">
+<meta name="theme-color" content="#05060f">
+<style>
+/* layout: one full-bleed stage and nothing else; the being is the whole page */
+:root{
+  --stage:#1c1a40; --stage-2:#2d2a63; --haze:rgba(255,196,107,.06); --star:rgba(255,255,255,.45);
+  --ink-dim:rgba(242,239,252,.66);
+  --sans:'Avenir Next','Segoe UI',system-ui,sans-serif;
+  color-scheme:dark;
+  box-sizing:border-box;
+  padding-top:env(safe-area-inset-top,0px);
+  padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){ --stage:#05060f; --stage-2:#15163f; }
+}
+:root[data-theme="dark"]{ --stage:#05060f; --stage-2:#15163f; }
+html{height:100%}
+body{height:100%;margin:0;background:var(--stage);overflow:hidden;overscroll-behavior:none;
+  -webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+.stage{position:fixed;inset:0;background:
+  radial-gradient(1.3px 1.3px at 12% 17%,var(--star) 50%,transparent 52%),
+  radial-gradient(1px 1px at 27% 62%,var(--star) 50%,transparent 52%),
+  radial-gradient(1.4px 1.4px at 44% 9%,var(--star) 50%,transparent 52%),
+  radial-gradient(1px 1px at 63% 28%,var(--star) 50%,transparent 52%),
+  radial-gradient(1.2px 1.2px at 81% 13%,var(--star) 50%,transparent 52%),
+  radial-gradient(1px 1px at 90% 55%,var(--star) 50%,transparent 52%),
+  radial-gradient(1.1px 1.1px at 7% 78%,var(--star) 50%,transparent 52%),
+  radial-gradient(1px 1px at 72% 74%,var(--star) 50%,transparent 52%),
+  radial-gradient(90% 55% at 50% 106%,var(--haze),transparent 70%),
+  radial-gradient(120% 85% at 50% 40%,var(--stage-2),var(--stage) 72%)}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+/* an optional readout of its state, shown only when the address ends in #mind */
+.mind{position:fixed;top:0;left:0;margin:0;pointer-events:none;white-space:pre;
+  padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 0 max(16px,env(safe-area-inset-left,0px));
+  color:var(--ink-dim);font:400 12px/1.6 var(--sans);font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<div class="stage" id="stage"><canvas id="c" role="img" aria-label="A swarm of small lights that lives here. It notices your pointer and decides for itself what to do about it."></canvas></div>
+<pre class="mind" id="mind" hidden></pre>
+
+<script>
+(() => {
+'use strict';
+
+/* ---------- small helpers ---------- */
+const TAU = Math.PI * 2;
+const $ = id => document.getElementById(id);
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (a = 1, b) => b === undefined ? Math.random() * a : a + Math.random() * (b - a);
+const gauss = () => { let u = 0; while (!u) u = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * Math.random()); };
+const hueLerp = (a, b, t) => { const d = ((b - a + 540) % 360) - 180; return (a + d * t + 360) % 360; };
+const softmax = (u, temp) => { const m = Math.max(...u); const e = u.map(v => Math.exp((v - m) / temp)); const s = e.reduce((a, b) => a + b, 0); return e.map(v => v / s); };
+function rng32(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+const stage = $('stage'), cv = $('c'), ctx = cv.getContext('2d'), elMind = $('mind');
+const RM = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+/* ---------- what persists: one being per browser ---------- */
+const KEY = 'murmur.life.1';
+let P;
+function loadP() { try { const o = JSON.parse(localStorage.getItem(KEY) || 'null'); if (o && typeof o.seed === 'number') { o.mem = o.mem || {}; o.age = o.age || 0; o.visits = o.visits || 0; return o; } } catch (e) {} return null; }
+function freshP() {
+  let seed = (Math.random() * 2147483647) | 0, trust = .3;
+  // if an earlier version of this page left a being here, this is the same one
+  try { const old = JSON.parse(localStorage.getItem('murmur.v1') || 'null'); if (old && typeof old.seed === 'number') { seed = old.seed; trust = clamp(+old.trust || .3, .05, 1); } } catch (e) {}
+  return { seed, trust, age: 0, visits: 0, last: Date.now(), mem: {} };
+}
+function saveP() { try { P.last = Date.now(); P.D = D; P.M = M; P.val = Array.from(val, v => Math.round(v * 100) / 100); localStorage.setItem(KEY, JSON.stringify(P)); } catch (e) {} }
+
+/* ---------- temperament: fixed for life ---------- */
+const SIGS = [44, 158, 268, 328];
+let T;
+function makeT(seed) {
+  const r = rng32(seed);
+  const t = { bold: .2 + .7 * r(), social: .25 + .7 * r(), curious: .3 + .65 * r(), sensitive: .2 + .7 * r() };
+  t.sig = SIGS[Math.floor(r() * SIGS.length)];
+  t.phase = r() * TAU;
+  t.m0 = {
+    p: clamp(.15 + .35 * (t.social - .5) - .3 * (t.sensitive - .5), -1, 1),
+    a: clamp(.3 * (t.curious - .5) + .2 * (t.sensitive - .5), -1, 1),
+    d: clamp(.6 * (t.bold - .5), -1, 1)
+  };
+  return t;
+}
+
+/* ---------- everything it can do ---------- */
+// cur: only makes sense while you are here. dir: which way that wish pulls when it is torn. need: what it serves.
+// k: how hard it moves. e: the feeling that comes with it (pleasure, arousal, dominance, strength). b: body dials.
+const O = {
+  drift:    { dir: 'up', need: 'rest', k: 1.2, e: [.4, -.4, .2, .12],
+    b: { coh: .5, spd: .32, bri: .68, hue: 0, mix: 0, sharp: 0, size: .55, trail: .55, ring: 0, trem: 0, sink: 0, str: 0 } },
+  explore:  { dir: 'side', need: 'new', k: 1.5, e: [.2, .3, .2, .2],
+    b: { coh: .5, spd: .5, bri: .72, hue: 0, mix: 0, sharp: 0, size: .5, trail: .6, ring: 0, trem: 0, sink: 0, str: .5 } },
+  edge:     { dir: 'side', need: 'new', k: 1.2, e: [.1, .4, .2, .25],
+    b: { coh: .8, spd: .5, bri: .95, hue: 0, mix: 0, sharp: 0, size: .5, trail: .7, ring: 0, trem: 0, sink: 0, str: 0 } },
+  play:     { dir: 'side', need: 'new', k: 3.4, e: [.6, .6, .3, .4],
+    b: { coh: .5, spd: .9, bri: .9, hue: 90, mix: .25, sharp: 0, size: .58, trail: .86, ring: .8, trem: 0, sink: 0, str: 0 } },
+  rest:     { dir: 'down', need: 'rest', k: 1.2, e: [.2, -.7, 0, .3],
+    b: { coh: .55, spd: .1, bri: .3, hue: 0, mix: 0, sharp: 0, size: .5, trail: .8, ring: 0, trem: 0, sink: .16, str: 0 } },
+  regard:   { dir: 'up', need: 'new', k: 2, e: [.1, .1, .2, .15],
+    b: { coh: .9, spd: .3, bri: .9, hue: 0, mix: 0, sharp: 0, size: .5, trail: .4, ring: 0, trem: 0, sink: 0, str: 0 } },
+  watch:    { cur: 1, dir: 'to', need: 'new', k: 2.2, e: [.1, .4, .1, .25],
+    b: { coh: .8, spd: .22, bri: .88, hue: 0, mix: 0, sharp: 0, size: .5, trail: .45, ring: 0, trem: 0, sink: 0, str: .9 } },
+  approach: { cur: 1, dir: 'to', need: 'company', k: 2.8, e: [.4, .2, .1, .3],
+    b: { coh: .6, spd: .5, bri: .84, hue: 40, mix: .45, sharp: 0, size: .5, trail: .5, ring: .1, trem: 0, sink: 0, str: .5 } },
+  follow:   { cur: 1, dir: 'to', need: 'company', k: 2.6, e: [.5, .3, .1, .3],
+    b: { coh: .58, spd: .6, bri: .86, hue: 40, mix: .4, sharp: 0, size: .48, trail: .7, ring: 0, trem: 0, sink: 0, str: .65 } },
+  nuzzle:   { cur: 1, dir: 'to', need: 'company', k: 6, e: [.8, .1, .1, .5],
+    b: { coh: .78, spd: .45, bri: .7, hue: 345, mix: .7, sharp: 0, size: .34, trail: .6, ring: .95, trem: 0, sink: 0, str: 0 } },
+  tease:    { cur: 1, dir: 'side', need: 'new', k: 6, e: [.6, .7, .4, .4],
+    b: { coh: .6, spd: 1, bri: .92, hue: 90, mix: .3, sharp: 0, size: .4, trail: .85, ring: .3, trem: 0, sink: 0, str: .3 } },
+  invite:   { cur: 1, dir: 'side', need: 'company', k: 1.3, e: [.4, .3, .3, .3],
+    b: { coh: .6, spd: .45, bri: .88, hue: 44, mix: .35, sharp: 0, size: .46, trail: .6, ring: 0, trem: 0, sink: 0, str: .8 } },
+  avoid:    { cur: 1, dir: 'away', need: 'safety', k: 2.4, e: [-.3, -.1, .5, .3],
+    b: { coh: .8, spd: .25, bri: .45, hue: 250, mix: .5, sharp: .08, size: .34, trail: .35, ring: 0, trem: 0, sink: 0, str: 0 } },
+  flee:     { dir: 'away', need: 'safety', k: 9, e: [-.6, .8, -.7, .6],
+    b: { coh: .95, spd: 1, bri: .55, hue: 215, mix: .72, sharp: .15, size: .2, trail: .32, ring: 0, trem: .5, sink: 0, str: 0 } },
+  hide:     { dir: 'down', need: 'safety', k: 2.2, e: [-.7, -.5, -.4, .5],
+    b: { coh: .9, spd: .14, bri: .32, hue: 226, mix: .8, sharp: 0, size: .14, trail: .5, ring: 0, trem: .04, sink: .3, str: 0 } },
+  bristle:  { cur: 1, dir: 'to', need: 'safety', k: 7, e: [-.6, .7, .6, .5],
+    b: { coh: .86, spd: .7, bri: .96, hue: 8, mix: .92, sharp: 1, size: .46, trail: .25, ring: .1, trem: .12, sink: 0, str: .25 } },
+  seek:     { dir: 'to', need: 'company', k: 2, e: [-.2, .3, -.2, .3],
+    b: { coh: .55, spd: .4, bri: .6, hue: 215, mix: .35, sharp: 0, size: .44, trail: .6, ring: 0, trem: 0, sink: 0, str: .7 } }
+};
+const TORN = { coh: .72, spd: .5, bri: .78, hue: 0, mix: 0, sharp: 0, size: .5, trail: .4, ring: 0, trem: .12, sink: 0, str: 0 };
+const GLAD = { coh: .42, spd: .85, bri: 1, hue: 44, mix: .8, sharp: 0, size: .9, trail: .7, ring: .35, trem: 0, sink: 0, str: .3 };
+const TEMP = .36;
+const MIN = { edge: 6, regard: 5, play: 4, explore: 4, invite: 5, tease: 3, watch: 2.5, drift: 2.5, follow: 3, nuzzle: 3, rest: 4 };
+
+/* ---------- inner state ---------- */
+let D, M, emo = { p: 0, a: 0, d: 0, i: 0 };
+let I = 0;                       // how interested it is in you right now
+let pk = 0, sleep = 0, NIGHT = 0;
+let opt = 'drift', optT = 0, st = {}, dl = null, ep = null;
+let urgeT = 2, evt = null, lastDelib = -99, lastStartle = -99, lastFlinch = -99, viol = 0, glance = 0, glanceT = 4;
+let last = { names: ['drift'], p: [1], why: 'waking', chosen: 'drift' };
+let clock = 0, lastSave = 0, famMean = 0, slowT = 0, showMind = false, mindT = 0;
+const GW = 8, GH = 6;
+let fam, val;                    // its map of this screen: how well it knows each part, and how it feels there
+
+// what it can sense of you: only where your pointer is and how it moves
+const cur = { x: 0, y: 0, vx: 0, vy: 0, sp: 0, raw: 0, here: false, seen: false, still: 0, away: 999, sur: 0, hab: 0, near: 0, d: 9999, toward: 0, lastT: 0, ex: 0, ey: 0, stillSeen: false };
+
+function feel(p, a, d, i) {
+  const w = emo.i + i; if (w <= 0) return;
+  emo.p = (emo.p * emo.i + p * i) / w; emo.a = (emo.a * emo.i + a * i) / w; emo.d = (emo.d * emo.i + d * i) / w;
+  emo.i = Math.min(1, w);
+}
+const memo = o => (P.mem[o] ? P.mem[o].v : 0);
+const kind = o => /avoid|flee|hide|bristle/.test(o) ? 'away' : (O[o].cur || o === 'seek') ? 'you' : o === 'rest' ? 'rest' : 'own';
+
+/* ---------- body ---------- */
+let W = 0, H = 0, DPR = 1, S = 1, N = 0, NA = 0, Rb = 60;
+let mx, my, mvx, mvy, ma0, mu, mw, msz, mph, mhj, mlobe;
+const C = { x: 0, y: 0, vx: 0, vy: 0 }, G = { x: 0, y: 0 };
+const B = { coh: .5, spd: .32, bri: .68, hue: 44, sharp: 0, size: .55, trail: .55, ring: 0, trem: 0, sink: 0, str: 0 };
+let Bt = Object.assign({}, B), fast = false;
+let spinPh = 0, beatPh = 0, flPh = 0, stun = 0, merging = false;
+let lobes = [], form = null;
+const SPR = [], AUR = [];
+
+function makeSprites() {
+  for (let i = 0; i < 36; i++) {
+    const c = document.createElement('canvas'); c.width = c.height = 48;
+    const g = c.getContext('2d'), h = i * 10;
+    const gr = g.createRadialGradient(24, 24, 0, 24, 24, 24);
+    gr.addColorStop(0, 'hsla(' + h + ',100%,93%,1)');
+    gr.addColorStop(.22, 'hsla(' + h + ',100%,70%,.6)');
+    gr.addColorStop(.55, 'hsla(' + h + ',95%,56%,.13)');
+    gr.addColorStop(1, 'hsla(' + h + ',95%,50%,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, 48, 48);
+    SPR.push(c);
+    const c2 = document.createElement('canvas'); c2.width = c2.height = 64;
+    const g2 = c2.getContext('2d'), gr2 = g2.createRadialGradient(32, 32, 0, 32, 32, 32);
+    gr2.addColorStop(0, 'hsla(' + h + ',90%,62%,.5)'); gr2.addColorStop(.5, 'hsla(' + h + ',90%,58%,.16)'); gr2.addColorStop(1, 'hsla(' + h + ',90%,55%,0)');
+    g2.fillStyle = gr2; g2.fillRect(0, 0, 64, 64);
+    AUR.push(c2);
+  }
+}
+const hb = h => ((Math.round(h / 10) % 36) + 36) % 36;
+const spr = h => SPR[hb(h)];
+
+function resize() {
+  const r = stage.getBoundingClientRect();
+  W = Math.max(200, r.width); H = Math.max(200, r.height);
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S = clamp(Math.min(W, H) / 420, .8, 1.5);
+}
+function makeMotes() {
+  N = clamp(Math.round(Math.sqrt(W * H) * .75), 300, 640);
+  const f = () => new Float32Array(N);
+  mx = f(); my = f(); mvx = f(); mvy = f(); ma0 = f(); mu = f(); mw = f(); msz = f(); mph = f(); mhj = f();
+  mlobe = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    ma0[i] = rnd(TAU); mu[i] = Math.random(); mw[i] = rnd(.5, 1.5) * (Math.random() < .85 ? 1 : -1);
+    msz[i] = rnd(3.4, 8.2); mph[i] = rnd(TAU); mhj[i] = rnd(-16, 16);
+    mx[i] = C.x + rnd(-60, 60); my[i] = C.y + rnd(-60, 60);
+  }
+}
+// it starts small and fills out over its first twenty minutes of life
+function grow() { const n = Math.round(N * lerp(.7, 1, clamp(P.age / 1200))); for (let i = NA; i < n; i++) { mx[i] = C.x; my[i] = C.y; mvx[i] = mvy[i] = 0; mlobe[i] = 0; } NA = n; }
+function newLobe() { return { x: C.x, y: C.y, R: Rb, hue: B.hue, sharp: 0, ring: 0, str: 0, ax: 0, ay: 1, sink: 0, bri: B.bri, face: 0, frac: 1, dx: 0, dy: 0 }; }
+
+function bx(v) { const m = Math.min(Rb * .95 + 14, W * .45); return clamp(v, m, W - m); }
+function by(v) { const m = Math.min(Rb * .95 + 14, H * .45); return clamp(v, m, H - m); }
+const roomy = k => ({ x: clamp(C.x, Math.min(Rb * k, W * .5), Math.max(W - Rb * k, W * .5)), y: clamp(C.y, Math.min(Rb * 1.1, H * .5), Math.max(H - Rb * 1.1, H * .5)) });
+function farthest(p) {
+  let best = null, bd = -1;
+  for (const c of [[.14, .16], [.86, .16], [.14, .84], [.86, .84], [.5, .14], [.5, .86], [.12, .5], [.88, .5]]) {
+    const x = c[0] * W, y = c[1] * H, d = Math.hypot(x - p.x, y - p.y);
+    if (d > bd) { bd = d; best = { x, y }; }
+  }
+  return best;
+}
+function setDials(b, quick) { Bt = Object.assign({}, b); Bt.hue = b.mix ? hueLerp(T.sig, b.hue, b.mix) : T.sig; fast = !!quick; }
+function scatter(power) {
+  for (let i = 0; i < NA; i++) {
+    const dx = mx[i] - C.x, dy = my[i] - C.y, d = Math.hypot(dx, dy) || 1, k = (360 + rnd(520)) * power * S;
+    mvx[i] += dx / d * k; mvy[i] += dy / d * k;
+  }
+  stun = .32;
+}
+function shape(kind) { form = { kind, sep: 0, reach: 0, part: 0 }; }
+
+/* ---------- its map of the screen ---------- */
+const cellOf = (x, y) => clamp((y / H * GH) | 0, 0, GH - 1) * GW + clamp((x / W * GW) | 0, 0, GW - 1);
+const cellAt = i => ({ x: bx(((i % GW) + .5) / GW * W), y: by((((i / GW) | 0) + .5) / GH * H) });
+// somewhere it has not been lately
+function pickCell(awayFromHere) {
+  let best = 0, bs = -9;
+  for (let i = 0; i < GW * GH; i++) {
+    const p = cellAt(i);
+    let s = (1 - fam[i]) + rnd(.3) + .3 * val[i];
+    if (awayFromHere) s += .4 * clamp(Math.hypot(p.x - C.x, p.y - C.y) / (Math.min(W, H) * .6));
+    if (cur.here && P.trust < .4) s -= .6 * clamp(1 - Math.hypot(p.x - cur.x, p.y - cur.y) / (260 * S));
+    if (s > bs) { bs = s; best = i; }
+  }
+  return cellAt(best);
+}
+// the place it feels best in, low down if it has no better idea
+function restSpot() {
+  let best = 0, bs = -9;
+  for (let i = 0; i < GW * GH; i++) {
+    const p = cellAt(i);
+    let s = 1.2 * val[i] + .3 * ((i / GW) | 0) / (GH - 1) + rnd(.15);
+    if (cur.here && P.trust < .5) s -= .6 * clamp(1 - Math.hypot(p.x - cur.x, p.y - cur.y) / (320 * S));
+    if (s > bs) { bs = s; best = i; }
+  }
+  return cellAt(best);
+}
+
+/* ---------- sensing you ---------- */
+function aim() { return cur.here ? cur : cur.seen ? { x: cur.ex, y: cur.ey } : { x: W / 2, y: H / 2 }; }
+function moved(e) {
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, now = e.timeStamp || 0;
+  if (!cur.here) { cur.x = x; cur.y = y; cur.vx = cur.vy = 0; cur.lastT = now; arrive(); }
+  const dt = clamp((now - cur.lastT) / 1000, .004, .1); cur.lastT = now;
+  const dx = x - cur.x, dy = y - cur.y, dist = Math.hypot(dx, dy);
+  // it keeps guessing where you will be next; how wrong the guess was is how surprising you are
+  const gx = cur.vx * dt, gy = cur.vy * dt, err = Math.hypot(dx - gx, dy - gy) / (Math.hypot(gx, gy) + 14 * S);
+  cur.sur = lerp(cur.sur, clamp(err * .5 + .25 * clamp(Math.hypot(dx, dy) / dt / (600 * S))), .2);
+  cur.vx = lerp(cur.vx, dx / dt, .3); cur.vy = lerp(cur.vy, dy / dt, .3); cur.sp = Math.hypot(cur.vx, cur.vy); cur.raw = lerp(cur.raw, dist / dt, .5);
+  if (dist > 2) { cur.still = 0; cur.stillSeen = false; }
+  cur.x = x; cur.y = y;
+}
+function arrive() {
+  const gone = cur.away; cur.here = true; cur.seen = true; cur.away = 0; cur.still = 0; cur.stillSeen = false;
+  I = clamp(I + .25 + .3 * T.curious);
+  if (gone > 15 && D.lonely * P.trust > .25) feel(.8, .5, .2, .6);      // it missed you
+  if (!(opt === 'rest' && sleep > .5)) { evt = 'you came'; urgeT = Math.min(urgeT, .3); }
+}
+function leave() {
+  if (!cur.here) return;
+  cur.here = false; cur.ex = clamp(cur.x, 0, W); cur.ey = clamp(cur.y, 0, H); cur.sp = cur.raw = 0; cur.vx = cur.vy = 0; cur.near = 0;
+  if (/follow|nuzzle|approach|invite/.test(opt)) feel(-.3, -.1, -.2, .3);
+  if (dl) abortDelib();
+  if (O[opt].cur) { closeEpisode(); decide('you left'); } else { evt = 'you left'; urgeT = Math.min(urgeT, .6); }
+}
+function startle(th) {
+  lastStartle = clock; const asleep = opt === 'rest' && sleep > .5;
+  scatter(.5 + .6 * th); sleep = 0; pk = Math.min(3, pk + .6);
+  feel(-.6, .8, lerp(-.6, .5, T.bold), .7);
+  P.trust = clamp(P.trust - (.03 + .03 * th) * (asleep ? 1.6 : 1) * (P.trust > .65 && M.p > .1 ? .5 : 1), .02, 1);
+  D.safety = clamp(D.safety - .25 * (.5 + T.sensitive));
+  const c = cellOf(C.x, C.y); val[c] = clamp(val[c] - .35, -1, 1);      // it will remember that this happened here
+  if (ep) ep.bonus -= .5;
+  abortDelib(true);
+  const set = ['flee', 'bristle', 'hide'];
+  if (P.trust > .65 && M.p > .1 && th < .7) set.push('tease');         // between friends a lunge can be a game
+  decide('startled', set);
+}
+function perceive(dt) {
+  const fade = Math.exp(-dt * 5);
+  cur.sp *= fade; cur.vx *= fade; cur.vy *= fade; cur.raw *= fade; cur.sur *= Math.exp(-dt * 1.3);
+  cur.hab += cur.sur > cur.hab ? (cur.sur - cur.hab) * Math.min(1, dt * .3) : -cur.hab * dt * .02;   // it gets used to how you move, and forgets slowly
+  if (cur.here) cur.still += dt; else cur.away += dt;
+  const d = Math.hypot(cur.x - C.x, cur.y - C.y); cur.d = cur.here ? d : 9999;
+  cur.near = cur.here ? clamp(1 - (d - Rb) / (240 * S)) : 0;
+  const nov = Math.max(0, cur.sur - cur.hab), was = I;
+  I += (nov * 1.6 + (cur.here ? D.lonely * .07 * P.trust : 0)) * dt;
+  I = clamp(I - I * (.1 + .3 * D.crowd + (cur.here ? 0 : .25)) * dt);
+  if (cur.here && nov > .15) D.bored = clamp(D.bored - nov * .25 * dt);
+  if (was < .45 && I >= .45 && !O[opt].cur) { evt = 'you got its attention'; urgeT = Math.min(urgeT, .3); }
+  if (cur.here && cur.still > 7 && !cur.stillSeen) { cur.stillSeen = true; I = clamp(I + .2 + .3 * T.curious); evt = 'you went still'; urgeT = Math.min(urgeT, .4); }
+  if (!cur.here) { D.crowd = clamp(D.crowd - .06 * dt); return; }
+
+  const asleep = opt === 'rest' && sleep > .5;
+  cur.toward = d > 1 ? (cur.vx * (C.x - cur.x) + cur.vy * (C.y - cur.y)) / d : 0;
+  const wary = (.5 + T.sensitive) * (1.25 - P.trust);
+  const inBody = clamp(1 - (d - Rb) / (Rb * .8)), rough = inBody * clamp(cur.raw / (1600 * S));
+  viol = viol * Math.exp(-dt * 2.5) + rough * dt * 6;                       // fast movement right on top of it adds up
+  if (rough > .05) D.safety = clamp(D.safety - rough * wary * 2 * dt);
+  const stir = cur.near * clamp(cur.raw / (2200 * S));                           // fast movement close by
+  if (stir > .1) {
+    feel(-.1, .6, 0, .3 * stir * dt); D.safety = clamp(D.safety - stir * .1 * wary * dt);
+    if (stir > .45 && clock - lastFlinch > 1.2 && !asleep) { lastFlinch = clock; scatter(.08 + .1 * stir); glance = .8; D.safety = clamp(D.safety - .03 * wary); }
+  }
+  if (viol > lerp(1.3, .7, T.sensitive) * (.8 + .5 * P.trust) * (asleep ? 1.2 : 1) && clock - lastStartle > 1.5) { const th = clamp(viol / 2); viol = 0; startle(th); return; }
+  const engaged = /watch|approach|follow|nuzzle|tease|invite|seek/.test(opt);
+  if (cur.near > .55 && cur.sp < 260 * S && cur.toward < 250 * S && D.safety > .5 && P.trust < .6 && !/flee|bristle/.test(opt)) P.trust += .0025 * dt;
+  if (cur.near > .55 && cur.sp < 260 * S && D.safety > .5 && !/avoid|flee|hide|bristle/.test(opt)) {
+    // you are close and gentle: good, up to a point
+    P.trust = clamp(P.trust + (engaged ? .004 : .0008) * (1 - .6 * P.trust) * dt, .02, 1);
+    D.lonely = clamp(D.lonely - (engaged ? .015 : P.trust > .5 ? .006 : 0) * dt);
+    feel(lerp(-.1, .7, P.trust), .1, .1, .2 * dt);
+    const c = cellOf(C.x, C.y); val[c] = clamp(val[c] + .02 * dt, -1, 1);
+    if (ep && /approach|follow|nuzzle|seek/.test(ep.o)) ep.bonus += .08 * dt;
+  }
+  // once it has had its fill of company, staying close starts to wear on it; with a friend, hardly at all
+  if (cur.near > .3) D.crowd = clamp(D.crowd + (clamp(1.25 - 1.1 * P.trust) - D.crowd) * (.02 + .03 * cur.near) * (1.25 - T.social) * (D.lonely < .15 ? 1 : .3) * dt);
+  else D.crowd = clamp(D.crowd - .05 * dt);
+  // it is trying to get away and you chase it
+  if (/avoid|flee|hide/.test(opt) && cur.near > .35 && cur.toward > 250 * S) { P.trust = clamp(P.trust - .012 * dt, .02, 1); D.safety = clamp(D.safety - .04 * dt); pk = Math.min(3, pk + dt * .3); }
+  if (!O[opt].cur && !asleep) { glanceT -= dt * (.6 + 2 * I); if (glanceT <= 0) { glance = .7; glanceT = rnd(3, 8); } }
+}
+
+/* ---------- wanting: how much each thing appeals right now ---------- */
+function utilities() {
+  const b = T.bold, s = T.social, c = T.curious, z = T.sensitive, tr = P.trust;
+  const en = D.energy, lon = D.lonely, bor = D.bored, cr = D.crowd, fear = 1 - D.safety, tired = 1 - en;
+  const pos = Math.max(0, M.p), neg = Math.max(0, -M.p), known = famMean;
+  const near = cur.near, calm = clamp(1 - cur.sp / (500 * S)), moving = clamp(cur.sp / (300 * S));
+  const U = {
+    drift: .2 + .25 * pos + .15 * (1 - bor) - .3 * fear,
+    explore: 1.5 * bor * en * (1.15 - known) + .5 * c * (1 - known) - .7 * fear - .5 * tired,
+    edge: -.5 + 1.2 * bor * c * en + .4 * known - fear - .4 * tired,
+    play: -.3 + 1.6 * en * (bor + .2) * (.5 + pos) + .3 * b - 1.2 * fear - .6 * NIGHT,
+    rest: -.35 + 2.1 * tired + .9 * NIGHT * (1 - .5 * bor) * (cur.here ? .35 : 1) - .6 * Math.max(0, M.a) - .4 * fear,
+    regard: -.5 + .6 * c + .2 * pos - .4 * tired - fear,
+    hide: -.9 + 1.8 * fear * z * (1.1 - b) + .7 * neg + .8 * tired * fear
+  };
+  if (cur.here) {
+    U.watch = -.2 + 1.5 * I * (1 - cr) * (1.1 - .6 * tr) + .3 * c * (1 - .5 * tr) + .6 * (1 - tr) * near + .9 * fear * (1 - near) - .6 * tired;
+    U.approach = -.3 + 1.3 * lon * tr + 1.0 * I * tr + .7 * I * c * (1 - fear) + .3 * s - 1.1 * fear - 1.4 * cr - .9 * near;
+    U.follow = -.5 + 1.4 * tr * lon + .9 * I * tr + .4 * tr * moving + 1.0 * tr * moving * near + .5 * tr * s - 1.5 * cr - fear - .5 * tired;
+    U.nuzzle = -.5 + 1.4 * tr * near * calm * (lon + .3) + .9 * tr * s * near * calm + .6 * I * tr * near - 1.6 * cr - fear;
+    U.tease = -.6 + 1.6 * en * tr * moving * (bor + .3) * (.5 + pos) + .4 * b - fear - cr;
+    U.invite = -.7 + 1.6 * tr * (bor + .2) * (.5 + pos) + .3 * b - fear - .6 * tired - cr;
+    U.avoid = -.55 + 1.7 * cr + 1.0 * (1 - tr) * near * (1 - .5 * I) + .5 * fear;
+    U.flee = -.7 + 2.2 * fear * (.5 + z) * (.35 + .65 * near) + .7 * z * (1 - tr) * near * moving - (en < .08 ? 1.2 : 0);
+    U.bristle = -.9 + 1.7 * fear * b + .7 * (1 - tr) * near * b * fear + .4 * pk;
+    U.seek = -.5 + 1.2 * lon * tr * clamp(cur.still / 6) + .6 * c * clamp((cur.still - 6) / 6) - cr;   // you stopped moving
+  } else {
+    U.seek = -.5 + 1.5 * lon * tr * (cur.seen ? 1 : 0) * clamp(1 - cur.away / 40);                     // you left: where did you go?
+    U.flee = -.7 + 1.2 * fear * (.5 + z) - (en < .08 ? 1.2 : 0);
+  }
+  return U;
+}
+// the slower considerations it weighs when it is torn
+function second(o) {
+  const def = { rest: 1 - D.energy, company: D.lonely - D.crowd, new: D.bored, safety: (1 - D.safety) + .5 * D.crowd };
+  const mean = (def.rest + def.company + def.new + def.safety) / 4;
+  let e = .9 * (def[O[o].need] - mean) + .9 * memo(o);
+  const b = T.bold - .5, s = T.social - .5, c = T.curious - .5, z = T.sensitive - .5;
+  if (/approach|follow|nuzzle|seek|invite/.test(o)) e += .5 * (1.2 * s + .6 * (P.trust - .5));
+  else if (/explore|edge|play|tease|watch|regard/.test(o)) e += .6 * c;
+  else if (o === 'bristle') e += .7 * b;
+  else if (/flee|hide|avoid/.test(o)) e += .5 * (z - .8 * b);
+  else if (o === 'rest') e += .3 * NIGHT;
+  return e;
+}
+
+/* ---------- deciding ---------- */
+function closeEpisode() {
+  if (!ep) return;
+  const v = clamp((M.p - ep.p0) * 1.5 + ep.bonus, -1, 1), m = P.mem[ep.o] || (P.mem[ep.o] = { v: 0, n: 0 });
+  m.v = Math.round(lerp(m.v, v, m.n ? .25 : .6) * 100) / 100; m.n++;      // how did that go? it will lean on this next time
+  ep = null;
+}
+function decide(why, only) {
+  const U = utilities(); let names = Object.keys(U); if (only) names = names.filter(n => only.indexOf(n) >= 0);
+  if (D.energy < .15) { const spent = 1.5 * (.15 - D.energy) / .15; for (const n of names) if (n !== 'rest' && n !== 'hide') U[n] -= spent; }
+  const stay = opt === 'rest' ? .3 + .7 * sleep : .3;                     // what it is already doing has some pull; sleep has a lot
+  const u = names.map(n => U[n] + .5 * memo(n) + (n === opt && !only && why !== 'done' ? stay : 0));
+  const p = softmax(u, TEMP), order = names.map((n, i) => i).sort((a, c) => p[c] - p[a]), i1 = order[0], i2 = order[1], ic = names.indexOf(opt);
+  // a passing urge only breaks off what it is doing for something clearly better
+  if (why === 'urge') { if (optT < (kind(names[i1]) === 'away' ? .6 : (MIN[opt] || 1.2))) return; if (ic >= 0 && (i1 === ic || u[i1] - u[ic] < .3)) return; }
+  last = { names, p, why, chosen: null };
+  const k1 = kind(names[i1]), k2 = i2 === undefined ? k1 : kind(names[i2]);
+  const torn = !only && k1 !== k2 && p[i1] - p[i2] < .13 && p[i2] > .2 && clock - lastDelib > (k1 === 'own' || k1 === 'rest' ? (k2 === 'own' || k2 === 'rest' ? 30 : 9) : 9);
+  if (torn) { const ks = order.filter(i => p[i] >= .17).slice(0, 3).filter((i, n, a) => a.findIndex(j => kind(names[j]) === kind(names[i])) === n); startDelib(ks.map(i => names[i]), ks.map(i => p[i])); return; }
+  let k = i1;
+  if (why !== 'urge' && Math.random() < .3) { let r = Math.random(); for (let i = 0; i < p.length; i++) { r -= p[i]; if (r <= 0) { k = i; break; } } }   // it is not always the obvious choice
+  if (names[k] === opt && why !== 'done' && !only) { last.chosen = opt; return; }   // it would rather carry on
+  commit(names[k]);
+}
+function commit(o) {
+  closeEpisode();
+  opt = o; optT = 0; st = {}; form = null; if (o !== 'rest') sleep = 0;
+  ep = { o, p0: M.p, bonus: 0 };
+  setDials(O[o].b, o === 'flee' || o === 'bristle' || o === 'tease');
+  const e = O[o].e; feel(e[0], e[1], e[2], e[3]);
+  if (o === 'regard') shape('mirror'); else if (o === 'edge') shape('edge');
+  if (o === 'approach' && D.lonely > .5 && P.trust > .5) { st.joy = 1.4; setDials(GLAD); feel(.8, .5, .3, .5); }
+  last.chosen = o; urgeT = rnd(1.2, 2.2);
+}
+function dirOf(o, k) {
+  const tp = aim(); let tx = tp.x - C.x, ty = tp.y - C.y; const l = Math.hypot(tx, ty);
+  if (l < 12) { tx = 0; ty = 1; } else { tx /= l; ty /= l; }
+  switch (O[o].dir) {
+    case 'to': return [tx, ty];
+    case 'away': return [-tx, -ty];
+    case 'up': return [0, -1];
+    case 'down': return [0, 1];
+    default: return k % 2 ? [1, 0] : [-1, 0];
+  }
+}
+// torn: it pulls apart into one lobe per wish, and motes cross between them until one wish has nearly all of it
+function startDelib(ks, pr) {
+  closeEpisode();
+  const K = ks.length, s = pr.reduce((x, y) => x + y, 0), e = ks.map(second), me = e.reduce((x, y) => x + y, 0) / K;
+  dl = { ks, x: pr.map(v => Math.log(v / s)), dr: e.map(v => 1.1 * (v - me)), t: 0, q: pr.map(v => v / s) };
+  const dirs = ks.map(dirOf);
+  for (let k = 1; k < K; k++) for (let j = 0; j < k; j++) {
+    if (dirs[k][0] * dirs[j][0] + dirs[k][1] * dirs[j][1] > .7) { const an = Math.atan2(dirs[k][1], dirs[k][0]) + (k % 2 ? 1.25 : -1.25); dirs[k] = [Math.cos(an), Math.sin(an)]; }
+  }
+  lobes = ks.map((o, k) => {
+    const L = newLobe(), b = O[o].b;
+    L.dx = dirs[k][0]; L.dy = dirs[k][1]; L.ax = L.dx; L.ay = L.dy; L.str = .45;
+    L.hue = b.mix ? hueLerp(T.sig, b.hue, b.mix) : T.sig; L.sharp = b.sharp; L.ring = b.ring * .5; L.frac = dl.q[k];
+    return L;
+  });
+  for (let i = 0; i < NA; i++) { let r = Math.random(), k = 0; while (k < K - 1 && r > dl.q[k]) { r -= dl.q[k]; k++; } mlobe[i] = k; }
+  merging = false; form = null; sleep = 0;
+  setDials(TORN);
+}
+function takeLobe(w) {
+  if (w !== 0) {
+    for (let i = 0; i < NA; i++) { if (mlobe[i] === w) mlobe[i] = 0; else if (mlobe[i] === 0) mlobe[i] = w; }
+    const t = lobes[0]; lobes[0] = lobes[w]; lobes[w] = t;
+  }
+  C.x = lobes[0].x; C.y = lobes[0].y; C.vx = 0; C.vy = 0; G.x = C.x; G.y = C.y;
+  merging = lobes.length > 1;
+}
+// something cut the weighing short: it goes with whichever wish was ahead, or back to what it was doing
+function abortDelib(reflexFollows) {
+  if (!dl) return;
+  let best = 0; for (let k = 1; k < lobes.length; k++) if (lobes[k].frac > lobes[best].frac) best = k;
+  takeLobe(best); dl = null; lastDelib = clock;
+  if (reflexFollows) ep = { o: opt, p0: M.p, bonus: 0 };
+  else commit(O[opt].cur && !cur.here ? 'drift' : opt);
+}
+function stepDelib(dt) {
+  dl.t += dt; const K = dl.ks.length, sq = Math.sqrt(dt);
+  for (let k = 0; k < K; k++) dl.x[k] += dl.dr[k] * dt + .55 * sq * gauss();
+  const q = softmax(dl.x, 1); dl.q = q;
+  const sep = (46 * S + Rb * .95) * (1 + .12 * Math.sin(dl.t * 5.5));
+  const counts = new Array(K).fill(0);
+  for (let i = 0; i < NA; i++) counts[mlobe[i]]++;
+  for (let k = 0; k < K; k++) {
+    const L = lobes[k]; L.x = clamp(C.x + L.dx * sep, 34, W - 34); L.y = clamp(C.y + L.dy * sep, 34, H - 34); L.frac = q[k];
+    L.R = lerp(22, 128, B.size) * S * Math.sqrt(clamp(counts[k] / NA, .06, 1)) * 1.05;
+    L.bri = B.bri * lerp(.7, 1.05, q[k]); L.face += dt * .6; L.sink = 0;
+  }
+  let moves = Math.ceil(NA * dt * 1.6);
+  while (moves-- > 0) {
+    let a = 0, b = 0, sa = -1e9, sb = 1e9;
+    for (let k = 0; k < K; k++) { const d = counts[k] - q[k] * NA; if (d > sa) { sa = d; a = k; } if (d < sb) { sb = d; b = k; } }
+    if (sa < 1 || a === b) break;
+    for (let tries = 0; tries < 14; tries++) { const i = (Math.random() * NA) | 0; if (mlobe[i] === a) { mlobe[i] = b; counts[a]--; counts[b]++; break; } }
+  }
+  let best = 0; for (let k = 1; k < K; k++) if (q[k] > q[best]) best = k;
+  if ((q[best] >= .8 && dl.t > .8) || dl.t > 4.6) {
+    const o = dl.ks[best]; dl = null; lastDelib = clock;
+    takeLobe(best);
+    commit(O[o].cur && !cur.here ? 'drift' : o);
+  }
+}
+
+/* ---------- doing: each thing runs until it has had enough of it ---------- */
+function run(dt) {
+  optT += dt; const t = optT, a = aim();
+  let ux = C.x - a.x, uy = C.y - a.y; const dlen = Math.hypot(ux, uy) || 1; ux /= dlen; uy /= dlen;   // pointing away from what it attends to
+  let done = false;
+  switch (opt) {
+    case 'drift': {
+      if (!st.h) st.h = { x: C.x, y: C.y, max: rnd(5, 9) };
+      G.x = st.h.x + Math.min(W * .16, 110 * S) * Math.sin(clock * .35 + T.phase); G.y = st.h.y + Math.min(H * .07, 50 * S) * Math.sin(clock * .7 + T.phase);
+      done = t > st.h.max; break; }
+    case 'explore': {
+      if (!st.tg) { st.tg = pickCell(); st.arr = 0; st.linger = rnd(.5, 1.6); st.n = (st.n || 0) + 1; }
+      G.x = st.tg.x; G.y = st.tg.y;
+      if (Math.hypot(C.x - G.x, C.y - G.y) < 50 * S) { st.arr += dt; if (st.arr > st.linger) { if (D.bored < .2 || st.n >= 4 || D.energy < .2) done = true; else st.tg = null; } }
+      if (t > 22) done = true; break; }
+    case 'edge': { if (!st.max) { st.max = rnd(8, 13); G.x = C.x; G.y = C.y; } D.bored = clamp(D.bored - .05 * dt); done = t > st.max; break; }
+    case 'play': {
+      if (!st.c) st.c = { x: clamp(C.x, W * .3, W * .7), y: clamp(C.y, H * .3, H * .7) };
+      G.x = st.c.x + Math.min(W * .28, 180 * S) * Math.sin(t * 1.5); G.y = st.c.y + Math.min(H * .14, 95 * S) * Math.sin(t * 3);
+      D.bored = clamp(D.bored - .06 * dt); done = t > 5.6 || D.energy < .12; break; }
+    case 'rest': {
+      if (!st.spot) st.spot = restSpot();
+      G.x = st.spot.x; G.y = st.spot.y;
+      const settled = Math.hypot(C.x - G.x, C.y - G.y) < 40 * S, quiet = D.safety > .8 && (!cur.here || cur.near < .3 || P.trust > .6);
+      sleep = clamp(sleep + (settled && quiet ? dt / 16 : -dt / 3));       // left alone, it sinks into sleep
+      D.energy = clamp(D.energy + (.04 + .05 * sleep) * dt);
+      Bt.bri = lerp(.3, .13, sleep); Bt.spd = lerp(.1, .04, sleep);
+      if (settled && quiet) { const c = cellOf(C.x, C.y); val[c] = clamp(val[c] + .01 * dt, -1, 1); }
+      done = (D.energy > .93 && (NIGHT < .5 || D.bored > .75 || (cur.here && (I > .3 || cur.near > .3)))) || (D.energy > .6 && NIGHT < .4 && D.bored > .55 && t > 6); break; }
+    case 'regard': { if (!st.g) st.g = roomy(2.5); G.x = st.g.x; G.y = st.g.y; done = t > 5.6; break; }
+    case 'watch': {
+      if (!st.max) { st.max = rnd(4.5, 9); st.g = { x: C.x, y: C.y }; }                                  // it stops where it is and turns toward you
+      if (cur.near > .55 && P.trust < .5) st.g = { x: cur.x + ux * 250 * S, y: cur.y + uy * 250 * S };   // wary: it keeps its distance while it looks
+      G.x = st.g.x; G.y = st.g.y;
+      done = t > st.max || (t > 2.5 && I < .1) || D.crowd > .75; break; }
+    case 'approach': {
+      if (st.joy > 0) { st.joy -= dt; if (st.joy <= 0) setDials(O.approach.b); }
+      const dc = lerp(170, 64, P.trust) * S + Rb * .5; G.x = cur.x + ux * dc; G.y = cur.y + uy * dc;
+      if (Math.hypot(C.x - G.x, C.y - G.y) < 30 * S) st.arr = (st.arr || 0) + dt;
+      done = st.arr > 1 || t > 7; break; }
+    case 'follow': {
+      if (!st.max) st.max = rnd(8, 18);
+      const mv = cur.sp > 40 * S, hx = mv ? cur.vx / cur.sp : -ux, hy = mv ? cur.vy / cur.sp : -uy, dc = lerp(150, 70, P.trust) * S;   // it trails behind where you are heading
+      G.x = cur.x - hx * dc; G.y = cur.y - hy * dc;
+      done = t > st.max || D.crowd > .65 || (t > 3 && I < .08 && D.lonely < .15); break; }
+    case 'nuzzle': { G.x = cur.x; G.y = cur.y; done = t > 9 || D.crowd > .65 || (t > 1 && cur.near < .25); break; }
+    case 'tease': {
+      st.n = (st.n || 0) - dt;
+      if (st.n <= 0) { st.n = rnd(.45, .85); st.in = !st.in; const an = rnd(TAU), r = (st.in ? 50 : 210) * S; st.g = { x: cur.x + Math.cos(an) * r, y: cur.y + Math.sin(an) * r }; }
+      G.x = st.g.x; G.y = st.g.y; D.bored = clamp(D.bored - .08 * dt);
+      done = t > 5.5 || D.energy < .15; break; }
+    case 'invite': {
+      // it wants to go somewhere with you: it moves while you keep up, and stops to look back when you do not
+      if (!st.tg) { st.tg = pickCell(true); st.wait = 0; }
+      const withMe = cur.d < 230 * S + Rb;
+      if (Math.hypot(C.x - st.tg.x, C.y - st.tg.y) < 56 * S) {
+        if (withMe) { feel(.8, .4, .4, .7); ep.bonus += .6; P.trust = clamp(P.trust + .03, .02, 1); D.lonely = clamp(D.lonely - .2); D.bored = clamp(D.bored - .25); }
+        done = true; break;
+      }
+      if (withMe) { st.wait = 0; st.look = 0; G.x = st.tg.x; G.y = st.tg.y; }
+      else { st.wait += dt; st.look = 1; G.x = C.x; G.y = C.y; if (st.wait > 4.5) { feel(-.35, -.1, -.2, .4); ep.bonus -= .3; I *= .5; done = true; } }
+      if (t > 20) done = true; break; }
+    case 'avoid': {
+      G.x = cur.x + ux * 290 * S; G.y = cur.y + uy * 290 * S;
+      if (cur.near > .5 && Math.hypot(bx(G.x) - G.x, by(G.y) - G.y) > 80 * S) { if (cur.toward > 60 * S) { D.safety = clamp(D.safety - .1 * dt); pk = Math.min(3, pk + dt * .4); } }   // cornered
+      if (t > 1.5 && cur.near < .15 && !st.ok) { st.ok = 1; P.trust = clamp(P.trust + .015, .02, 1); ep.bonus += .2; }                                  // you gave it room
+      done = (t > 2.5 && D.crowd < .25 && D.safety > .7) || t > 7; break; }
+    case 'flee': { if (!st.a) st.a = farthest(a); G.x = st.a.x; G.y = st.a.y; if (Math.hypot(C.x - G.x, C.y - G.y) < 40 * S) st.arr = (st.arr || 0) + dt; done = st.arr > 1 || t > 4; break; }
+    case 'hide': { if (!st.a) st.a = farthest(a); G.x = st.a.x; G.y = st.a.y; D.safety = clamp(D.safety + .03 * dt); done = (t > 3 && D.safety > .8) || t > 9; break; }
+    case 'bristle': { if (!st.a) st.a = { x: C.x, y: C.y }; const lunge = 30 * S * Math.max(0, Math.sin(t * 7)); G.x = st.a.x - ux * lunge; G.y = st.a.y - uy * lunge; D.safety = clamp(D.safety + .06 * dt); done = t > 2.4; break; }
+    case 'seek': {
+      if (cur.here) { G.x = cur.x + ux * 110 * S; G.y = cur.y + uy * 110 * S; done = t > 5 || (t > 1 && cur.still < .4); }
+      else { G.x = cur.ex + ux * 80 * S; G.y = cur.ey + uy * 80 * S; if (t > 6.5) { if (D.lonely > .5) feel(-.4, -.2, -.3, .4); done = true; } }
+      break; }
+  }
+  if (done) { closeEpisode(); decide('done'); }
+}
+
+/* ---------- needs, mood and the map change on their own ---------- */
+function nightNow() { const d = new Date(), h = d.getHours() + d.getMinutes() / 60; return h >= 23 || h < 5.5 ? 1 : h >= 21 ? (h - 21) / 2 : h < 7.5 ? (7.5 - h) / 2 : 0; }
+function stepMind(dt) {
+  const act = opt === 'rest' ? 0 : (.35 + B.spd * 1.5);
+  D.energy = clamp(D.energy - dt * .0048 * act * (1 + NIGHT));
+  if (!(cur.here && cur.near > .5)) D.lonely = clamp(D.lonely + dt * .005 * (.5 + T.social));
+  if (/drift|rest|watch|hide|avoid/.test(opt) && sleep < .5) D.bored = clamp(D.bored + dt * .02 * (.5 + T.curious));
+  D.safety = clamp(D.safety + dt * .06 * (.4 + T.bold) * (cur.here && cur.near > .4 && P.trust < .4 ? .4 : 1) * (!cur.here || cur.sp < 300 * S ? 1.5 : 1));
+  pk = Math.max(0, pk - dt * .08); glance = Math.max(0, glance - dt);
+  if (P.trust < .3 && D.safety > .8) P.trust += .0006 * dt;
+  emo.i *= Math.exp(-dt / 6);
+  const k = .35 * emo.i * dt;
+  M.p += (emo.p - M.p) * k; M.a += (emo.a - M.a) * k; M.d += (emo.d - M.d) * k;
+  if (M.p * emo.p + M.a * emo.a + M.d * emo.d > emo.p * emo.p + emo.a * emo.a + emo.d * emo.d) { M.p += emo.p * .08 * emo.i * dt; M.a += emo.a * .08 * emo.i * dt; M.d += emo.d * .08 * emo.i * dt; }
+  const r = dt / 70;
+  M.p = clamp(M.p + (T.m0.p - M.p) * r, -1, 1); M.a = clamp(M.a + (T.m0.a - M.a) * r, -1, 1); M.d = clamp(M.d + (T.m0.d - M.d) * r, -1, 1);
+  // where it is becomes familiar; everywhere else slowly becomes new again
+  const c = cellOf(C.x, C.y), fresh = 1 - fam[c];
+  if (/explore|invite|edge/.test(opt)) D.bored = clamp(D.bored - fresh * .06 * dt);
+  fam[c] = Math.min(1, fam[c] + dt * .25);
+  for (let i = 0; i < GW * GH; i++) { fam[i] = Math.max(0, fam[i] - dt * .0035); val[i] *= 1 - dt * .0008; }
+  slowT -= dt;
+  if (slowT <= 0) { slowT = 1; let m = 0; for (let i = 0; i < GW * GH; i++) m += fam[i]; famMean = m / (GW * GH); NIGHT = nightNow(); grow(); }
+}
+// time it did not see pass: while the tab was hidden, or between visits
+function elapse(sec) {
+  if (!(sec > 2)) return;
+  D.energy = clamp(D.energy + sec * .01); D.lonely = clamp(D.lonely + sec * .0015 * (.5 + T.social)); D.bored = clamp(D.bored + sec * .002);
+  D.safety = clamp(D.safety + sec * .02); D.crowd = clamp(D.crowd - sec * .05);
+  const f = Math.exp(-sec / 300); for (let i = 0; i < GW * GH; i++) fam[i] *= f;
+  const g = Math.exp(-sec / 600); M.p = lerp(T.m0.p, M.p, g); M.a = lerp(T.m0.a, M.a, g); M.d = lerp(T.m0.d, M.d, g);
+  if (P.trust < .3) P.trust = lerp(.3, P.trust, Math.exp(-sec / 3600));
+  I = 0; emo.i = 0;
+}
+
+/* ---------- frame update ---------- */
+function update(dt) {
+  clock += dt; P.age += dt;
+  perceive(dt); stepMind(dt);
+  if (dl) stepDelib(dt);
+  else {
+    run(dt);
+    urgeT -= dt;
+    if (!dl && urgeT <= 0) { urgeT = rnd(1.1, 2.2); const w = evt || 'urge'; evt = null; decide(w); }
+  }
+
+  if (!dl) {
+    const k = O[opt].k;
+    G.x = bx(G.x); G.y = by(G.y);
+    C.vx += ((G.x - C.x) * k - C.vx * 2 * Math.sqrt(k) * .9) * dt; C.vy += ((G.y - C.y) * k - C.vy * 2 * Math.sqrt(k) * .9) * dt;
+    C.x += C.vx * dt; C.y += C.vy * dt;
+  }
+  const r = 1 - Math.exp(-dt * (fast ? 7 : 3.2));
+  for (const key in B) { if (key === 'hue') B.hue = hueLerp(B.hue, Bt.hue, r); else B[key] += (Bt[key] - B[key]) * r; }
+  const briMood = clamp(.86 + .2 * M.p, .6, 1.1), spdMood = clamp(.9 + .25 * M.a, .6, 1.2);
+  Rb = lerp(22, 128, B.size) * S;
+  spinPh += dt * lerp(.25, 2.6, clamp(B.spd * spdMood)) * (RM ? .7 : 1);
+  beatPh += dt * TAU * lerp(.6 + .8 * clamp(.5 + .5 * M.a), .22, sleep);
+  flPh += dt * (2 + 6 * B.spd);
+
+  if (!dl) {
+    const L = lobes[0], sp = Math.hypot(C.vx, C.vy); let tp = aim(), str = B.str, ax, ay;
+    if (glance > 0) { tp = cur; str = Math.max(str, .5); }                                   // a glance your way, nothing more
+    if (glance <= 0 && sp > 6 && (/explore|flee|play/.test(opt) || (opt === 'invite' && !st.look))) { ax = C.vx / sp; ay = C.vy / sp; }   // leaning the way it is going
+    else { ax = tp.x - C.x; ay = tp.y - C.y; const al = Math.hypot(ax, ay); if (al > 1) { ax /= al; ay /= al; } else { ax = 0; ay = 1; } }
+    L.x = C.x; L.y = C.y; L.R = Rb; L.sharp = B.sharp; L.ring = B.ring; L.str = str; L.ax = ax; L.ay = ay;
+    L.sink = B.sink + Math.max(0, -M.p) * .1; L.bri = B.bri * briMood; L.face += dt * .6; L.frac = 1; L.hue = B.hue;
+    if (merging) {
+      let left = 0, moves = Math.ceil(NA * dt * 2.4);
+      for (let k = 1; k < lobes.length; k++) { lobes[k].x = lerp(lobes[k].x, C.x, dt * 2.2); lobes[k].y = lerp(lobes[k].y, C.y, dt * 2.2); lobes[k].bri = L.bri * .8; }
+      for (let i = 0; i < NA; i++) if (mlobe[i] !== 0) { if (moves-- > 0 && Math.random() < .5) mlobe[i] = 0; else left++; }
+      if (!left) { lobes.length = 1; merging = false; }
+    }
+  }
+  const fm = dl ? null : form;
+  if (fm) {
+    if (fm.kind === 'mirror') {
+      const out = optT < 4.2;
+      fm.sep += ((out ? Rb * 1.25 + 30 * S : 0) - fm.sep) * (1 - Math.exp(-dt * 2.2)); fm.reach += ((optT > 2 && out ? .9 : 0) - fm.reach) * (1 - Math.exp(-dt * 1.6));
+    } else fm.part = clamp(optT / 3) * clamp(((st.max || 10) - optT) / 2);   // it spills out along the border, then gathers itself again
+  }
+
+  // every mote chases its own place in the formation
+  stun = Math.max(0, stun - dt);
+  const kS = lerp(7, 40, B.coh) * (stun > 0 ? .12 : 1), cD = 2 * Math.sqrt(kS) * .6;
+  const nz = (lerp(170, 34, B.coh) + B.trem * 1400) * S;
+  const pulse = 1 + (.05 + .07 * sleep) * Math.sin(beatPh);                // asleep, it breathes slow and deep
+  for (let i = 0; i < NA; i++) {
+    const u = mu[i], L = lobes[mlobe[i]] || lobes[0], ang = ma0[i] + spinPh * mw[i];
+    let tx, ty;
+    if (fm && fm.kind === 'mirror') {          // two halves, one the reflection of the other
+      const side = (i & 1) ? 1 : -1, r0 = Rb * .62, rad = r0 * Math.sqrt(u);
+      let lx = Math.cos(ang) * rad; const e = Math.max(0, lx / r0); lx += e * e * fm.reach * Rb * .7;
+      tx = C.x + side * fm.sep - side * lx; ty = C.y + Math.sin(ang) * rad;
+    } else if (fm && fm.kind === 'edge' && i < fm.part * NA) {   // feeling its way along the border of its world
+      const m = 7, w2 = W - 2 * m, h2 = H - 2 * m, per = 2 * (w2 + h2), q = (((u + clock * .028 * mw[i]) % 1) + 1) % 1 * per;
+      if (q < w2) { tx = m + q; ty = m; } else if (q < w2 + h2) { tx = m + w2; ty = m + q - w2; }
+      else if (q < 2 * w2 + h2) { tx = m + w2 - (q - w2 - h2); ty = m + h2; } else { tx = m; ty = m + h2 - (q - 2 * w2 - h2); }
+      tx += mhj[i] * .2; ty += Math.sin(mph[i]) * 3;
+    } else {
+      let rad = L.R * lerp(Math.sqrt(u), .82 + .18 * u, L.ring) * pulse;
+      if (L.sharp > .01) rad *= 1 + L.sharp * (1.15 * Math.pow(.5 + .5 * Math.cos(7 * ang + L.face), 5) - .25);
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      tx = L.x + ca * rad; ty = L.y + sa * rad;
+      if (L.str > .01) { const al = Math.max(0, ca * L.ax + sa * L.ay), e = al * al * L.str * rad * 1.1; tx += L.ax * e; ty += L.ay * e; }
+      ty += L.sink * (30 + 60 * u) * S;
+    }
+    mvx[i] += ((tx - mx[i]) * kS - mvx[i] * cD + (Math.random() - .5) * nz) * dt;
+    mvy[i] += ((ty - my[i]) * kS - mvy[i] * cD + (Math.random() - .5) * nz) * dt;
+    mx[i] += mvx[i] * dt; my[i] += mvy[i] * dt;
+  }
+  if (clock - lastSave > 8) { lastSave = clock; saveP(); }
+}
+
+/* ---------- drawing ---------- */
+function draw(dt) {
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(0,0,0,' + (1 - Math.pow(1 - lerp(.4, .075, B.trail), dt * 60)).toFixed(3) + ')';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'lighter';
+  const fm = dl ? null : form;
+  if (!fm || fm.kind !== 'edge') for (const L of lobes) {
+    const r = L.R * 2 + 26 * S;
+    ctx.globalAlpha = clamp(.035 * L.bri * Math.sqrt(clamp(L.frac, .05, 1)));
+    ctx.drawImage(AUR[hb(L.hue)], L.x - r, L.y - r, r * 2, r * 2);
+  }
+  for (let i = 0; i < NA; i++) {
+    const L = lobes[mlobe[i]] || lobes[0];
+    const s = msz[i] * S * (.8 + .5 * L.bri);
+    ctx.globalAlpha = clamp(L.bri * (.55 + .45 * Math.sin(mph[i] + flPh)));
+    ctx.drawImage(spr(L.hue + mhj[i]), mx[i] - s, my[i] - s, s * 2, s * 2);
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- an optional readout, off unless asked for ---------- */
+function readout() {
+  const pc = v => String(Math.round(clamp(v) * 100)).padStart(3, ' ') + '%';
+  const top = last.names.map((n, i) => [n, last.p[i]]).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  elMind.textContent = [
+    dl ? 'torn between ' + dl.ks.map((k, i) => k + ' ' + Math.round(dl.q[i] * 100)).join(' / ') : 'doing: ' + opt + (opt === 'rest' && sleep > .5 ? ' (asleep)' : ''),
+    'last weighed (' + last.why + '): ' + top.map(x => x[0] + ' ' + Math.round(x[1] * 100)).join(', '),
+    'energy ' + pc(D.energy) + '   wants company ' + pc(D.lonely) + '   crowded ' + pc(D.crowd),
+    'bored ' + pc(D.bored) + '   feels safe ' + pc(D.safety) + '   interest in you ' + pc(I),
+    'trust in you ' + pc(P.trust) + '   knows its world ' + pc(famMean) + '   age ' + Math.round(P.age / 60) + ' min'
+  ].join('\n');
+}
+function setMind(on) { showMind = on; elMind.hidden = !on; if (on) readout(); }
+
+/* ---------- input: only where your pointer is. Nothing is clickable. ---------- */
+window.addEventListener('pointermove', moved);
+window.addEventListener('pointerdown', moved);
+window.addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') leave(); });
+window.addEventListener('pointercancel', leave);
+document.documentElement.addEventListener('mouseleave', leave);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('keydown', e => { if (e.key === 'm' || e.key === 'M') setMind(!showMind); });
+window.addEventListener('hashchange', () => setMind(location.hash === '#mind'));
+
+/* ---------- start ---------- */
+makeSprites(); resize();
+P = loadP() || freshP(); T = makeT(P.seed);
+D = P.D && typeof P.D.energy === 'number' ? P.D : { energy: .85, lonely: .45, bored: .3, safety: 1, crowd: 0 };
+M = P.M && typeof P.M.p === 'number' ? P.M : { p: T.m0.p, a: T.m0.a, d: T.m0.d };
+fam = new Float32Array(GW * GH); val = new Float32Array(GW * GH);
+if (Array.isArray(P.val) && P.val.length === GW * GH) val.set(P.val);
+elapse((Date.now() - (P.last || Date.now())) / 1000); P.visits++; NIGHT = nightNow();
+C.x = W * rnd(.35, .65); C.y = H * rnd(.35, .55); G.x = C.x; G.y = C.y;
+makeMotes(); grow(); B.hue = T.sig; Rb = lerp(22, 128, B.size) * S; lobes = [newLobe()];
+setDials(O.drift.b); decide('waking'); saveP();
+if (location.hash === '#mind') setMind(true);
+
+window.addEventListener('resize', () => { resize(); C.x = bx(C.x); C.y = by(C.y); });
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); leave(); saveP(); return; }
+  if (hiddenAt) { elapse((Date.now() - hiddenAt) / 1000); hiddenAt = 0; }
+});
+window.addEventListener('pagehide', saveP);
+
+let prev = 0;
+function frame(ts) {
+  const t = ts / 1000, dt = Math.min(.034, Math.max(.001, t - prev)); prev = t;
+  update(dt); draw(dt);
+  if (showMind) { mindT += dt; if (mindT > .2) { mindT = 0; readout(); } }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(ts => { prev = ts / 1000; requestAnimationFrame(frame); });
+
+// a handle for testing from the console
+window.__murmur = { step: dt => { update(dt); draw(dt); }, moved, leave, commit, decide, utilities, torn: (a, b) => startDelib([a, b], [.5, .5]),
+  state: () => ({ opt, optT, dl, D, M, T, P, C, I, cur, last, lobes, form, sleep, NA, N, mx, my, famMean, NIGHT }) };
+})();
+</script>
+</body>
+</html>
